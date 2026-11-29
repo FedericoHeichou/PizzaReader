@@ -5,7 +5,9 @@ namespace Tests\Feature\Api;
 use App\Models\Chapter;
 use App\Models\Comic;
 use App\Models\Settings;
+use App\Models\User;
 use Illuminate\Foundation\Testing\RefreshDatabase;
+use Symfony\Component\Process\Process;
 use Tests\TestCase;
 
 /**
@@ -279,6 +281,73 @@ class ReaderApiTest extends TestCase
         $response = $this->getJson('/api/read/' . $comic->slug . '/en/ch/1');
         $response->assertStatus(200)
                  ->assertJsonStructure(['comic', 'chapter']);
+    }
+
+    public function test_cached_reader_routes_use_the_current_requests_session(): void
+    {
+        $cachePath = tempnam(sys_get_temp_dir(), 'reader-routes-');
+        $this->assertNotFalse($cachePath);
+
+        try {
+            (new Process([PHP_BINARY, 'artisan', 'route:cache'], base_path(), [
+                'APP_ENV' => 'testing',
+                'APP_ROUTES_CACHE' => $cachePath,
+                'APP_CONFIG_CACHE' => $cachePath . '.config',
+                'DB_CONNECTION' => 'sqlite',
+                'DB_DATABASE' => ':memory:',
+            ]))->mustRun();
+            require $cachePath;
+
+            // The proxy setting must be read on requests, not baked into the compiled routes.
+            config(['settings.cache_proxy_enabled' => true, 'settings.cache_proxy_max_age' => 120]);
+
+            $comic = Comic::factory()->create(['hidden' => 0]);
+            $chapter = Chapter::factory()->create([
+                'comic_id' => $comic->id,
+                'language' => 'en',
+                'chapter' => 1,
+                'volume' => null,
+                'subchapter' => null,
+                'hidden' => 0,
+            ]);
+            $path = '/api/read/' . $comic->slug . '/en/ch/1';
+            $cookie = config('session.cookie');
+            $editor = User::factory()->editor()->create(['all_comics' => true]);
+            $reader = User::factory()->create();
+
+            foreach ([[$editor, $chapter->id], [$reader, null]] as [$user, $expectedId]) {
+                $login = $this->post('/admin/login', [
+                    'email' => $user->email,
+                    'password' => 'password',
+                    'timezone' => 'UTC',
+                ])->assertRedirect()->assertCookie($cookie);
+                $this->assertAuthenticatedAs($user);
+
+                // Discard in-process auth/session state without clearing the saved session.
+                auth()->forgetGuards();
+                session()->flush();
+
+                $response = $this->call('GET', $path, cookies: [
+                    $cookie => $login->getCookie($cookie, false)->getValue(),
+                ]);
+                $response->assertOk()->assertJsonPath('chapter.id', $expectedId)->assertCookie($cookie);
+                $this->assertTrue($response->headers->hasCacheControlDirective('no-store'));
+
+                auth()->forgetGuards();
+                session()->flush();
+            }
+
+            $guest = $this->getJson($path);
+            $guest->assertOk()->assertJsonPath('chapter.id', null)->assertCookieMissing($cookie);
+            $this->assertTrue($guest->headers->hasCacheControlDirective('public'));
+            $this->assertSame(120, $guest->getMaxAge());
+            $this->assertContains('Cookie', $guest->getVary());
+            $this->assertNotNull($guest->getEtag());
+        } finally {
+            if (is_file($cachePath)) {
+                unlink($cachePath);
+            }
+        }
     }
 
     public function test_read_returns_comic_and_chapter_structure(): void

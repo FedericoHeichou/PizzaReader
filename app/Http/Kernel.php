@@ -77,5 +77,7 @@ class Kernel extends HttpKernel
         'auth.yourself' => \App\Http\Middleware\AllowYourself::class,
         'log.request' => \App\Http\Middleware\LogRequest::class,
         'enforce.html' => \App\Http\Middleware\EnforceHtml::class,
+        'reader.context' => \App\Http\Middleware\ReaderContext::class,
+        'reader.guest-cache' => \App\Http\Middleware\GuestReaderCache::class,
     ];
 }
