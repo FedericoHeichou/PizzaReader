@@ -12,6 +12,7 @@ class EncryptCookies extends Middleware
      * @var array<int, string>
      */
     protected $except = [
-        //
+        // The reader uses the same vote token with and without session middleware.
+        'vote_token',
     ];
 }

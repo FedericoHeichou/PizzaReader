@@ -40,7 +40,7 @@ class RouteServiceProvider extends ServiceProvider
         });
 
         $this->routes(function () use ($base_uri) {
-            Route::middleware(isset($_COOKIE[config('session.cookie')]) ? 'web': 'api')
+            Route::middleware('reader.context')
                 ->prefix($base_uri . 'api')
                 ->group(base_path('routes/api.php'));
 
@@ -48,7 +48,7 @@ class RouteServiceProvider extends ServiceProvider
                 ->prefix($base_uri)
                 ->group(base_path('routes/web.php'));
 
-            Route::middleware(isset($_COOKIE[config('session.cookie')]) ? 'web' : 'api')
+            Route::middleware('reader.context')
                 ->prefix($base_uri)
                 ->namespace($this->namespace)
                 ->group(base_path('routes/fe.php'));

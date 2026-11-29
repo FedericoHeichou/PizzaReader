@@ -4,8 +4,11 @@ namespace Tests\Feature\Api;
 
 use App\Models\Chapter;
 use App\Models\Comic;
+use App\Models\Rating;
 use App\Models\Settings;
+use App\Models\User;
 use Illuminate\Foundation\Testing\RefreshDatabase;
+use Symfony\Component\Process\Process;
 use Tests\TestCase;
 
 /**
@@ -281,6 +284,73 @@ class ReaderApiTest extends TestCase
                  ->assertJsonStructure(['comic', 'chapter']);
     }
 
+    public function test_cached_reader_routes_use_the_current_requests_session(): void
+    {
+        $cachePath = tempnam(sys_get_temp_dir(), 'reader-routes-');
+        $this->assertNotFalse($cachePath);
+
+        try {
+            (new Process([PHP_BINARY, 'artisan', 'route:cache'], base_path(), [
+                'APP_ENV' => 'testing',
+                'APP_ROUTES_CACHE' => $cachePath,
+                'APP_CONFIG_CACHE' => $cachePath . '.config',
+                'DB_CONNECTION' => 'sqlite',
+                'DB_DATABASE' => ':memory:',
+            ]))->mustRun();
+            require $cachePath;
+
+            // The proxy setting must be read on requests, not baked into the compiled routes.
+            config(['settings.cache_proxy_enabled' => true, 'settings.cache_proxy_max_age' => 120]);
+
+            $comic = Comic::factory()->create(['hidden' => 0]);
+            $chapter = Chapter::factory()->create([
+                'comic_id' => $comic->id,
+                'language' => 'en',
+                'chapter' => 1,
+                'volume' => null,
+                'subchapter' => null,
+                'hidden' => 0,
+            ]);
+            $path = '/api/read/' . $comic->slug . '/en/ch/1';
+            $cookie = config('session.cookie');
+            $editor = User::factory()->editor()->create(['all_comics' => true]);
+            $reader = User::factory()->create();
+
+            foreach ([[$editor, $chapter->id], [$reader, null]] as [$user, $expectedId]) {
+                $login = $this->post('/admin/login', [
+                    'email' => $user->email,
+                    'password' => 'password',
+                    'timezone' => 'UTC',
+                ])->assertRedirect()->assertCookie($cookie);
+                $this->assertAuthenticatedAs($user);
+
+                // Discard in-process auth/session state without clearing the saved session.
+                auth()->forgetGuards();
+                session()->flush();
+
+                $response = $this->call('GET', $path, cookies: [
+                    $cookie => $login->getCookie($cookie, false)->getValue(),
+                ]);
+                $response->assertOk()->assertJsonPath('chapter.id', $expectedId)->assertCookie($cookie);
+                $this->assertTrue($response->headers->hasCacheControlDirective('no-store'));
+
+                auth()->forgetGuards();
+                session()->flush();
+            }
+
+            $guest = $this->getJson($path);
+            $guest->assertOk()->assertJsonPath('chapter.id', null)->assertCookieMissing($cookie);
+            $this->assertTrue($guest->headers->hasCacheControlDirective('public'));
+            $this->assertSame(120, $guest->getMaxAge());
+            $this->assertContains('Cookie', $guest->getVary());
+            $this->assertNotNull($guest->getEtag());
+        } finally {
+            if (is_file($cachePath)) {
+                unlink($cachePath);
+            }
+        }
+    }
+
     public function test_read_returns_comic_and_chapter_structure(): void
     {
         $comic = Comic::factory()->create(['hidden' => 0]);
@@ -356,5 +426,69 @@ class ReaderApiTest extends TestCase
         $response = $this->getJson('/api/vote/' . $chapter->id);
         $response->assertStatus(200)
                  ->assertJsonPath('your_vote', null);
+    }
+
+    public function test_vote_rejects_missing_or_invalid_tokens_without_saving_a_rating(): void
+    {
+        $chapter = Chapter::factory()->create(['language' => 'en', 'chapter' => 1]);
+        $path = '/api/vote/' . $chapter->comic->slug . '/en/ch/1';
+
+        $this->postJson($path, ['vote' => 4])->assertForbidden();
+        $this->assertDatabaseCount(Rating::class, 0);
+
+        $token = $this->getJson('/api/vote/' . $chapter->id)->assertOk()->json('vote_token');
+        $this->withCredentials()->withUnencryptedCookie('vote_token', $token);
+        $this->postJson($path, ['vote' => 4, 'vote_token' => 'mismatch'])->assertForbidden();
+        $this->postJson($path, ['vote' => 4, 'vote_token' => [$token]])->assertForbidden();
+        $this->assertDatabaseCount(Rating::class, 0);
+        $this->assertNull($chapter->refresh()->rating);
+    }
+
+    public function test_vote_rejects_unavailable_targets_without_saving_a_rating(): void
+    {
+        $chapter = Chapter::factory()->licensed()->create(['language' => 'en', 'chapter' => 1]);
+        $base = '/api/vote/' . $chapter->comic->slug . '/en';
+        $token = $this->getJson('/api/vote/' . $chapter->id)->assertOk()->json('vote_token');
+        $this->withCredentials()->withUnencryptedCookie('vote_token', $token);
+        $vote = ['vote' => 4, 'vote_token' => $token];
+
+        $this->postJson($base . '/ch', $vote)->assertNotFound();
+        $this->postJson('/api/vote/missing-comic/en/ch/1', $vote)->assertNotFound();
+        $this->postJson($base . '/ch/999', $vote)->assertNotFound();
+        $this->postJson($base . '/ch/1', $vote)->assertForbidden();
+        $this->assertDatabaseCount(Rating::class, 0);
+        $this->assertNull($chapter->refresh()->rating);
+    }
+
+    public function test_vote_cookie_works_before_and_after_login(): void
+    {
+        $chapter = Chapter::factory()->create(['language' => 'en', 'chapter' => 1]);
+        $path = '/api/vote/' . $chapter->comic->slug . '/en/ch/1';
+        $statusPath = '/api/vote/' . $chapter->id;
+        $guestStatus = $this->getJson($statusPath)->assertOk();
+        $token = $guestStatus->json('vote_token');
+        $this->assertNotEmpty($token);
+        $guestStatus->assertPlainCookie('vote_token', $token);
+
+        $this->withCredentials()->withUnencryptedCookie('vote_token', $token);
+        $this->postJson($path, ['vote' => 4, 'vote_token' => $token])->assertOk();
+        $this->assertDatabaseHas(Rating::class, ['chapter_id' => $chapter->id, 'rating' => 4]);
+
+        $user = User::factory()->create();
+        $name = config('session.cookie');
+        $session = $this->post('/admin/login', [
+            'email' => $user->email,
+            'password' => 'password',
+            'timezone' => 'UTC',
+        ])->assertRedirect()->assertCookie($name)->getCookie($name, false)->getValue();
+        auth()->forgetGuards();
+        session()->flush();
+        $this->withUnencryptedCookie($name, $session);
+
+        $this->getJson($statusPath)->assertOk()->assertCookie($name)
+            ->assertJsonPath('vote_token', $token)->assertJsonPath('your_vote', 4);
+        $this->postJson($path, ['vote' => 5, 'vote_token' => $token])->assertOk();
+        $this->assertDatabaseHas(Rating::class, ['chapter_id' => $chapter->id, 'rating' => 5]);
+        $this->assertDatabaseCount(Rating::class, 1);
     }
 }

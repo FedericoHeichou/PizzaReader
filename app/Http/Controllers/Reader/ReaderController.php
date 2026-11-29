@@ -17,6 +17,7 @@ use Illuminate\Http\Request;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Storage;
 use Illuminate\Http\JsonResponse;
+use Symfony\Component\HttpFoundation\Cookie;
 use Symfony\Component\HttpFoundation\StreamedResponse;
 
 class ReaderController extends Controller {
@@ -196,44 +197,50 @@ class ReaderController extends Controller {
     /**
      * @throws \Exception
      */
-    public function get_vote($chapter_id): JsonResponse {
-        $your_vote = Rating::where([['chapter_id', $chapter_id], ['ip', request()->ip()]])->first();
-        if (!isset($_COOKIE['vote_token'])) {
+    public function get_vote(Request $request, $chapter_id): JsonResponse {
+        $your_vote = Rating::where([['chapter_id', $chapter_id], ['ip', $request->ip()]])->first();
+        $vote_token = $request->cookie('vote_token');
+        $needs_cookie = !is_string($vote_token) || $vote_token === '';
+        if ($needs_cookie) {
             $vote_token = bin2hex(random_bytes(32));
-            setcookie('vote_token', $vote_token, array('expires' => time() + 36000, 'path' => '/', 'samesite' => 'lax'));
-        } else {
-            $vote_token = $_COOKIE['vote_token'];
         }
-        $response = [
-            'vote_id' => $chapter_id,
-            'vote_token' => $vote_token,
-            'your_vote' => $your_vote ? $your_vote->rating : null
-        ];
+
         // If the cache is enabled maybe you need to use this not-cached endpoint to increment views
         if (config('settings.cache_proxy_enabled')) {
             $chapter = Chapter::find($chapter_id);
-            if ($chapter) View::incrementIfNew($chapter, request()->ip());
+            if ($chapter) View::incrementIfNew($chapter, $request->ip());
         }
-        return response()->json($response);
+
+        $response = response()->json([
+            'vote_id' => $chapter_id,
+            'vote_token' => $vote_token,
+            'your_vote' => $your_vote?->rating,
+        ])->header('Cache-Control', 'private, no-store');
+        if ($needs_cookie) {
+            $response->cookie(Cookie::create('vote_token', $vote_token, now()->addHours(10), secure: $request->isSecure()));
+        }
+        return $response;
     }
 
     public function vote(Request $request, $comic_slug, $language, $ch = null): JsonResponse {
         $request->validate([
             'vote' => ['integer', 'min:1', 'max:5', 'required'],
         ]);
-        if (!isset($_COOKIE['vote_token']) || $_COOKIE['vote_token'] !== $request->vote_token) response()->json(['error' => 'missing or invalid vote_token'], 403);
+        $cookie_token = $request->cookie('vote_token');
+        $vote_token = $request->input('vote_token');
+        if (!is_string($cookie_token) || $cookie_token === '' || !is_string($vote_token) || !hash_equals($cookie_token, $vote_token)) {
+            return response()->json(['error' => 'missing or invalid vote_token'], 403);
+        }
         $ch = $this->explodeCh($language, $ch);
-        if (!$ch) response()->json(['error' => 'chapter not found'], 404);
+        if (!$ch) return response()->json(['error' => 'chapter not found'], 404);
 
         $comic = Comic::publicSlug($comic_slug);
-        if (!$comic) response()->json(['error' => 'comic not found'], 404);
+        if (!$comic) return response()->json(['error' => 'comic not found'], 404);
 
         $chapter = Chapter::publicFilterByCh($comic, $ch);
-        if (!$chapter) response()->json(['error' => 'chapter not found'], 404);
-        if (Chapter::isLicensed($chapter)) response()->json(['error' => 'chapter licensed'], 403);
+        if (!$chapter) return response()->json(['error' => 'chapter not found'], 404);
+        if (Chapter::isLicensed($chapter)) return response()->json(['error' => 'chapter licensed'], 403);
 
-        $sum_inc;
-        $count_inc;
         $fallback = false;
         $old_rating = Rating::where([['chapter_id', $chapter->id], ['ip', request()->ip()]])->first();
         if ($old_rating === null) {
